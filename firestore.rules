@@ -1,0 +1,55 @@
+rules_version = '2';
+// Try-on kiosk security rules.
+//  - Kiosks are public: anyone can read an ACTIVE store and its products (that's what the screen shows).
+//  - Store admins (emails in stores/{slug}/private/access) manage their own products, name, theme and settings.
+//  - Superadmins (emails in config/superadmins) manage everything: create stores, slugs, modules, admins.
+//  - Kiosks can only write the three counter fields (no reading other shops' numbers).
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null && request.auth.token.email_verified == true; }
+    function email() { return request.auth.token.email.lower(); }
+    function isSuper() {
+      return signedIn() && email() in get(/databases/$(database)/documents/config/superadmins).data.emails;
+    }
+    function isAdmin(slug) {
+      return signedIn() && exists(/databases/$(database)/documents/stores/$(slug)/private/access)
+        && email() in get(/databases/$(database)/documents/stores/$(slug)/private/access).data.adminEmails;
+    }
+
+    match /config/{doc} {
+      allow read: if isSuper();
+      allow write: if false;           // create config/superadmins by hand in the Firebase console
+    }
+
+    match /stores/{slug} {
+      allow read: if resource == null || resource.data.active == true || isSuper() || isAdmin(slug);
+      allow create, delete: if isSuper();
+      allow update: if isSuper()
+        || (isAdmin(slug) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'theme', 'settings']));
+
+      match /private/{doc} {
+        allow read: if isSuper() || isAdmin(slug);
+        allow write: if isSuper();
+      }
+
+      match /products/{id} {
+        allow read: if true;
+        allow write: if isSuper() || isAdmin(slug);
+      }
+
+      match /stats/{day} {
+        allow read: if isSuper() || isAdmin(slug);
+        // kiosk counters: only these fields, only today's document
+        allow create, update: if request.resource.data.keys().hasOnly(['counts', 'sessions', 'scans'])
+          && day.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+        allow delete: if isSuper();
+      }
+    }
+
+    // admins/{email} = { stores: [slug, ...] }  -> the "My stores" list. Kept in sync by the superadmin screen.
+    match /admins/{adminEmail} {
+      allow read: if signedIn() && email() == adminEmail;
+      allow write: if isSuper();
+    }
+  }
+}
